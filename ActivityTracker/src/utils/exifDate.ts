@@ -1,16 +1,20 @@
 /**
  * Reading the capture date out of a photo.
  *
- * Two ways in, because the two platforms hand us different things:
+ * Three ways in, because platforms and image formats differ:
  *
  *  - `exifDateFromTags` takes the already-parsed tag object that
  *    expo-image-picker returns on native when asked for `exif: true`.
- *  - `readExifDate` parses the bytes itself, which is what web needs: the web
- *    build of the picker hands back a blob URL and no metadata at all.
+ *  - `readExifDate` parses embedded date metadata straight from the image file
+ *    header (JPEG EXIF, PNG eXIf / Creation Time / tIME, WebP EXIF), which web
+ *    needs because the web picker hands back a blob URL and no tag object.
+ *  - `resolveCaptureDate` tries EXIF tags first, then embedded header metadata,
+ *    and finally falls back to the source file's creation date when no metadata
+ *    is present (such as screenshots or re-encoded images).
  *
- * Only the header is ever needed. EXIF lives in an APP1 segment near the front
- * of the file, so the caller reads the first block of bytes and nothing else —
- * we are never holding a photo in memory to find out when it was taken.
+ * Only the header is ever needed. Metadata lives near the front of the file,
+ * so the caller reads the first block of bytes and nothing else — we are never
+ * holding a photo in memory to find out when it was taken.
  *
  * Note on time zones: an EXIF timestamp is wall-clock time with no zone, which
  * is exactly what the entry's start and end fields are too. So it is parsed as
@@ -45,6 +49,17 @@ const u32 = (bytes: Uint8Array, offset: number, littleEndian: boolean): number =
       ((bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]);
 
 /**
+ * Parse a millisecond epoch timestamp into a valid Date, rejecting missing,
+ * zero/negative, non-finite, or pre-1900 values.
+ */
+export const parseTimestamp = (ms?: number | null): Date | null => {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime()) || date.getFullYear() < 1900) return null;
+  return date;
+};
+
+/**
  * Parse an EXIF timestamp, "YYYY:MM:DD HH:MM:SS".
  *
  * Rejects the all-zero stamp cameras write when their clock has never been
@@ -70,6 +85,25 @@ export const parseExifDateString = (value?: string | null): Date | null => {
 };
 
 /**
+ * Parse a general metadata timestamp (EXIF-style, ISO 8601, RFC 2822, etc.).
+ * Requires a 4-digit year and a time component so bare numbers or ambiguous
+ * date-only strings are rejected.
+ */
+const parseMetadataDateString = (value?: string | null): Date | null => {
+  const exifParsed = parseExifDateString(value);
+  if (exifParsed) return exifParsed;
+
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!/\d{4}/.test(trimmed) || !/\d{1,2}:\d{2}/.test(trimmed)) return null;
+  if (/\b0000\b/.test(trimmed)) return null;
+
+  const date = new Date(trimmed);
+  if (Number.isNaN(date.getTime()) || date.getFullYear() < 1900) return null;
+  return date;
+};
+
+/**
  * Pull a date out of a parsed tag object.
  *
  * Shapes differ by platform and picker version: iOS tends to give a flat
@@ -79,7 +113,14 @@ export const parseExifDateString = (value?: string | null): Date | null => {
 export const exifDateFromTags = (exif?: Record<string, any> | null): Date | null => {
   if (!exif || typeof exif !== 'object') return null;
 
-  const nested = [exif, exif['{Exif}'], exif.Exif, exif.exif].filter(
+  const nested = [
+    exif,
+    exif['{Exif}'],
+    exif['{TIFF}'],
+    exif['{PNG}'],
+    exif.Exif,
+    exif.exif,
+  ].filter(
     (candidate): candidate is Record<string, any> =>
       !!candidate && typeof candidate === 'object',
   );
@@ -87,6 +128,13 @@ export const exifDateFromTags = (exif?: Record<string, any> | null): Date | null
   for (const name of ['DateTimeOriginal', 'DateTimeDigitized', 'DateTime']) {
     for (const source of nested) {
       const parsed = parseExifDateString(source[name]);
+      if (parsed) return parsed;
+    }
+  }
+
+  for (const name of ['CreateDate', 'CreationTime']) {
+    for (const source of nested) {
+      const parsed = parseMetadataDateString(source[name]);
       if (parsed) return parsed;
     }
   }
@@ -202,17 +250,33 @@ const scanIfd = (
   }
 };
 
-/**
- * Read the capture date straight from JPEG bytes.
- *
- * Returns null for anything that is not a JPEG carrying EXIF — PNGs and
- * screenshots normally have no capture date at all, and inventing one from the
- * file's modification time would usually just record when it was downloaded.
- */
-export const readExifDate = (bytes?: Uint8Array | null): Date | null => {
-  if (!bytes || bytes.length < 16) return null;
+const decodeLatin1 = (bytes: Uint8Array): string => {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+};
 
-  const tiff = findTiffBlock(bytes);
+const decodeUtf8 = (bytes: Uint8Array): string => {
+  if (typeof TextDecoder !== 'undefined') {
+    try {
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    } catch {
+      // Fall back to byte-by-byte decoding if TextDecoder rejects options.
+    }
+  }
+  return decodeLatin1(bytes);
+};
+
+const findZero = (bytes: Uint8Array, start: number, end: number): number => {
+  for (let i = start; i < end; i++) {
+    if (bytes[i] === 0) return i;
+  }
+  return -1;
+};
+
+const readTiffDate = (tiff?: Uint8Array | null): Date | null => {
   if (!tiff || tiff.length < 8) return null;
 
   const littleEndian = tiff[0] === 0x49 && tiff[1] === 0x49;
@@ -236,6 +300,205 @@ export const readExifDate = (bytes?: Uint8Array | null): Date | null => {
     if (parsed) return parsed;
   }
   return null;
+};
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+const readPngDate = (bytes: Uint8Array): Date | null => {
+  if (bytes.length < 8) return null;
+  for (let i = 0; i < PNG_SIGNATURE.length; i++) {
+    if (bytes[i] !== PNG_SIGNATURE[i]) return null;
+  }
+
+  let creationTimeDate: Date | null = null;
+  let timeChunkDate: Date | null = null;
+  let offset = 8;
+
+  while (offset + 12 <= bytes.length) {
+    const length = u32(bytes, offset, false);
+    if (length > 0x7fffffff) break;
+
+    const type = String.fromCharCode(
+      bytes[offset + 4],
+      bytes[offset + 5],
+      bytes[offset + 6],
+      bytes[offset + 7],
+    );
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+
+    if (type === 'IDAT' || type === 'IEND') break;
+
+    if (type === 'eXIf') {
+      const exifDate = readTiffDate(bytes.subarray(dataStart, Math.min(dataEnd, bytes.length)));
+      if (exifDate) return exifDate;
+    } else if (type === 'tEXt' && dataEnd <= bytes.length && !creationTimeDate) {
+      const sep = findZero(bytes, dataStart, dataEnd);
+      if (sep > dataStart) {
+        const keyword = decodeLatin1(bytes.subarray(dataStart, sep)).toLowerCase();
+        if (keyword === 'creation time') {
+          const parsed = parseMetadataDateString(decodeLatin1(bytes.subarray(sep + 1, dataEnd)));
+          if (parsed) creationTimeDate = parsed;
+        }
+      }
+    } else if (type === 'iTXt' && dataEnd <= bytes.length && !creationTimeDate) {
+      const sep = findZero(bytes, dataStart, dataEnd);
+      if (sep > dataStart && sep + 2 < dataEnd) {
+        const keyword = decodeLatin1(bytes.subarray(dataStart, sep)).toLowerCase();
+        const compressionFlag = bytes[sep + 1];
+        if (keyword === 'creation time' && compressionFlag === 0) {
+          const langEnd = findZero(bytes, sep + 3, dataEnd);
+          if (langEnd !== -1) {
+            const transEnd = findZero(bytes, langEnd + 1, dataEnd);
+            if (transEnd !== -1) {
+              const text = decodeUtf8(bytes.subarray(transEnd + 1, dataEnd));
+              const parsed = parseMetadataDateString(text);
+              if (parsed) creationTimeDate = parsed;
+            }
+          }
+        }
+      }
+    } else if (type === 'tIME' && length === 7 && dataEnd <= bytes.length && !timeChunkDate) {
+      const year = u16(bytes, dataStart, false);
+      const month = bytes[dataStart + 2];
+      const day = bytes[dataStart + 3];
+      const hour = bytes[dataStart + 4];
+      const minute = bytes[dataStart + 5];
+      const rawSecond = bytes[dataStart + 6];
+      if (
+        year >= 1900 &&
+        month >= 1 &&
+        month <= 12 &&
+        day >= 1 &&
+        day <= 31 &&
+        hour <= 23 &&
+        minute <= 59 &&
+        rawSecond <= 60
+      ) {
+        const second = Math.min(rawSecond, 59);
+        const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+        if (
+          !Number.isNaN(date.getTime()) &&
+          date.getUTCMonth() === month - 1 &&
+          date.getUTCDate() === day
+        ) {
+          timeChunkDate = date;
+        }
+      }
+    }
+
+    if (dataEnd > bytes.length) break;
+    offset = dataEnd + 4;
+  }
+
+  return creationTimeDate ?? timeChunkDate ?? null;
+};
+
+const readWebpDate = (bytes: Uint8Array): Date | null => {
+  if (
+    bytes.length < 12 ||
+    bytes[0] !== 0x52 || // R
+    bytes[1] !== 0x49 || // I
+    bytes[2] !== 0x46 || // F
+    bytes[3] !== 0x46 || // F
+    bytes[8] !== 0x57 || // W
+    bytes[9] !== 0x45 || // E
+    bytes[10] !== 0x42 || // B
+    bytes[11] !== 0x50 // P
+  ) {
+    return null;
+  }
+
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const fourcc = String.fromCharCode(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3],
+    );
+    const size = u32(bytes, offset + 4, true);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + size;
+
+    if (fourcc === 'EXIF') {
+      let payload = bytes.subarray(dataStart, Math.min(dataEnd, bytes.length));
+      if (
+        payload.length >= 6 &&
+        payload[0] === 0x45 &&
+        payload[1] === 0x78 &&
+        payload[2] === 0x69 &&
+        payload[3] === 0x66 &&
+        payload[4] === 0x00 &&
+        payload[5] === 0x00
+      ) {
+        payload = payload.subarray(6);
+      }
+      const parsed = readTiffDate(payload);
+      if (parsed) return parsed;
+    }
+
+    const next = dataEnd + (size % 2);
+    if (next <= offset || dataEnd > bytes.length) break;
+    offset = next;
+  }
+
+  return null;
+};
+
+/**
+ * Read the capture date straight from image header bytes (JPEG EXIF, PNG
+ * eXIf / Creation Time / tIME, or WebP EXIF).
+ *
+ * Returns null when the image has no embedded date metadata (common for
+ * screenshots and re-encoded images), allowing callers to decide whether to
+ * fall back to a file creation timestamp.
+ */
+export const readExifDate = (bytes?: Uint8Array | null): Date | null => {
+  if (!bytes || bytes.length < 12) return null;
+
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    return readTiffDate(findTiffBlock(bytes));
+  }
+
+  return readPngDate(bytes) ?? readWebpDate(bytes);
+};
+
+export interface CaptureDateSources {
+  exif?: Record<string, any> | null;
+  readHeader?: () => Promise<Uint8Array | null>;
+  readCreationDate?: () => Promise<Date | null>;
+}
+
+/**
+ * Resolve an image's date in priority order:
+ *  1. Parsed EXIF / metadata tags from the picker.
+ *  2. Embedded header metadata (JPEG EXIF, PNG eXIf / Creation Time / tIME, WebP EXIF).
+ *  3. Source file creation date fallback when no metadata is present.
+ */
+export const resolveCaptureDate = async (
+  sources: CaptureDateSources,
+): Promise<Date | null> => {
+  try {
+    const fromTags = exifDateFromTags(sources.exif);
+    if (fromTags) return fromTags;
+  } catch {
+    // Ignore malformed EXIF objects and continue to fallbacks.
+  }
+
+  try {
+    const header = sources.readHeader ? await sources.readHeader() : null;
+    const fromHeader = readExifDate(header);
+    if (fromHeader) return fromHeader;
+  } catch {
+    // Ignore header read failures and continue to file creation date fallback.
+  }
+
+  try {
+    return sources.readCreationDate ? await sources.readCreationDate() : null;
+  } catch {
+    return null;
+  }
 };
 
 export interface CaptureRange {

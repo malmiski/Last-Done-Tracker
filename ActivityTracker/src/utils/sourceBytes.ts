@@ -9,7 +9,13 @@
  * doing.
  */
 import { File } from 'expo-file-system';
+import { parseTimestamp } from './exifDate';
 import { HEADER_BYTES } from './jpegSize';
+
+export interface SourceAssetLike {
+  uri?: string | null;
+  file?: { lastModified?: number } | null;
+}
 
 export const readSourceHeader = async (
   uri?: string | null,
@@ -30,6 +36,32 @@ export const readSourceHeader = async (
     } finally {
       handle.close();
     }
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Read the file creation date for a picked asset on native.
+ *
+ * Uses `File.creationTime` (and falls back to `File.modificationTime` when
+ * creationTime is null, e.g. Android < API 26). Both properties are reported
+ * in milliseconds since epoch by expo-file-system.
+ */
+export const readSourceCreationDate = async (
+  source?: SourceAssetLike | null,
+): Promise<Date | null> => {
+  const fromFile = parseTimestamp(source?.file?.lastModified);
+  if (fromFile) return fromFile;
+
+  const uri = source?.uri;
+  if (!uri) return null;
+  if (!uri.startsWith('file://') && !uri.startsWith('/')) return null;
+
+  try {
+    const file = new File(uri);
+    if (!file.exists) return null;
+    return parseTimestamp(file.creationTime) ?? parseTimestamp(file.modificationTime);
   } catch {
     return null;
   }

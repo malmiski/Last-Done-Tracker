@@ -13,8 +13,8 @@ import { importImage, importBase64Image } from '../src/utils/imageUtils';
 import * as imageStore from '../src/utils/imageStore';
 import { deleteUnreferencedRefs } from '../src/utils/imageOwnership';
 import { trimmedRows } from '../src/utils/blackBorders';
-import { CaptureRange, captureRange, exifDateFromTags, readExifDate } from '../src/utils/exifDate';
-import { readSourceHeader } from '../src/utils/sourceBytes';
+import { CaptureRange, captureRange, resolveCaptureDate } from '../src/utils/exifDate';
+import { readSourceCreationDate, readSourceHeader } from '../src/utils/sourceBytes';
 import {
   copyEntryToClipboard,
   mergeImageRefs,
@@ -372,26 +372,22 @@ const EditEntryScreen: React.FC = () => {
   };
 
   /**
-   * When was this photo taken?
+   * When was this photo taken or created?
    *
-   * Two sources because the platforms differ: native pickers parse the EXIF
-   * for us when asked, while the web picker hands back a blob URL and no
-   * metadata at all, so there we read the file's own header. Either way only
-   * the header is touched — the photo is never pulled onto the heap for this.
-   *
-   * Returns null for the common case of an image with no capture date, which
-   * is most screenshots and anything that has been through a re-encode.
+   * Checked in priority order:
+   *  1. Parsed EXIF tags supplied by the native picker.
+   *  2. Embedded header metadata (JPEG EXIF, PNG eXIf / Creation Time / tIME,
+   *     WebP EXIF) read from the leading bytes of the file.
+   *  3. Source file creation date (`asset.file.lastModified` on web,
+   *     `File.creationTime` / `modificationTime` on native) when no metadata
+   *     is present, such as screenshots or re-encoded images.
    */
-  const captureDateOf = async (asset: ImagePicker.ImagePickerAsset): Promise<Date | null> => {
-    try {
-      const fromTags = exifDateFromTags((asset as any).exif);
-      if (fromTags) return fromTags;
-      return readExifDate(await readSourceHeader(asset.uri));
-    } catch {
-      // Metadata is a convenience; never let it break an import.
-      return null;
-    }
-  };
+  const captureDateOf = async (asset: ImagePicker.ImagePickerAsset): Promise<Date | null> =>
+    resolveCaptureDate({
+      exif: (asset as any).exif,
+      readHeader: () => readSourceHeader(asset.uri),
+      readCreationDate: () => readSourceCreationDate(asset),
+    });
 
   const pickImage = async (replaceIndex: number = -1) => {
     const isMultiple = replaceIndex === -1;
@@ -501,7 +497,7 @@ const EditEntryScreen: React.FC = () => {
     updateStartStates(captureDates.start);
     updateEndStates(captureDates.end);
     setCaptureDates(null);
-    showToast('Times updated', 'Start and end taken from the photo metadata.', 'success');
+    showToast('Times updated', 'Start and end taken from the photo dates.', 'success');
   };
 
   const adjustStartTime = (minutes: number) => {

@@ -6,7 +6,13 @@
  * through fetch. Only a prefix is materialised: `Blob.slice` is a view, so the
  * ArrayBuffer that reaches the heap is the header and nothing more.
  */
+import { parseTimestamp } from './exifDate';
 import { HEADER_BYTES } from './jpegSize';
+
+export interface SourceAssetLike {
+  uri?: string | null;
+  file?: { lastModified?: number } | null;
+}
 
 export const readSourceHeader = async (
   uri?: string | null,
@@ -24,3 +30,15 @@ export const readSourceHeader = async (
     return null;
   }
 };
+
+/**
+ * Read the file creation date for a picked asset on web.
+ *
+ * On web, `expo-image-picker` attaches the browser `File` on `asset.file`
+ * and `lastModified` is the only file timestamp exposed by the Web File API
+ * (reflecting the photo/screenshot creation date on iOS Safari/Chrome photo
+ * picker and the OS file timestamp on desktop/Android).
+ */
+export const readSourceCreationDate = async (
+  source?: SourceAssetLike | null,
+): Promise<Date | null> => parseTimestamp(source?.file?.lastModified);
