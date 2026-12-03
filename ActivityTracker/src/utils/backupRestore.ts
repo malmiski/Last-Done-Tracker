@@ -9,7 +9,7 @@ import * as database from './database';
 import * as imageStore from './imageStore';
 import { generateActivityId } from './crypto';
 import { Tag } from '../data/activity-details';
-import { classifyImageValue, detectLayout, parseCsvRow, resolveAvailableImageId } from './csvFormat';
+import { classifyImageValue, detectLayout, parseCsvRecords, parseCsvRow, resolveAvailableImageId } from './csvFormat';
 import { isFileRef, isInlineBase64, makeFileRef, stripDataUri } from './imageRef';
 import { ImportResult, ProgressCallback } from './backupTypes';
 
@@ -22,8 +22,8 @@ export const restoreFromCsv = async (
   availableIds: Map<string, string>,
   onProgress?: ProgressCallback,
 ): Promise<ImportResult> => {
-  const lines = csvText.split('\n');
-  const layout = detectLayout(lines[0]);
+  const records = parseCsvRecords(csvText);
+  const layout = records.length > 0 ? detectLayout(records[0]) : null;
   if (!layout) {
     alert('Invalid CSV format: missing required columns (Activity, Date/StartDate).');
     return { entriesImported: 0, imagesImported: 0, imagesMissing: 0 };
@@ -35,8 +35,8 @@ export const restoreFromCsv = async (
   let entriesImported = 0;
   let imagesMissing = 0;
 
-  for (let index = 1; index < lines.length; index++) {
-    const row = parseCsvRow(lines[index], layout);
+  for (let index = 1; index < records.length; index++) {
+    const row = parseCsvRow(records[index], layout);
     if (!row) continue;
 
     const activityId = row.activityId || (await generateActivityId(row.activityName));
@@ -132,7 +132,7 @@ export const restoreFromCsv = async (
 
     entriesImported += 1;
     if (entriesImported % 50 === 0) {
-      onProgress?.({ phase: 'restoring', completed: entriesImported, total: lines.length - 1 });
+      onProgress?.({ phase: 'restoring', completed: entriesImported, total: records.length - 1 });
       await new Promise<void>(resolve => setTimeout(resolve, 0));
     }
   }

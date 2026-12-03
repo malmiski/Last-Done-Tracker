@@ -8,6 +8,7 @@ import {
   formatDatePrefix,
   parseArchiveName,
   parseCsvLine,
+  parseCsvRecords,
   parseCsvRow,
   recordImportedId,
   resolveAvailableImageId,
@@ -76,13 +77,54 @@ describe('CSV escaping', () => {
     expect(escapeCsv(undefined)).toBe('');
   });
 
-  it('flattens newlines so a row stays on one line', () => {
-    expect(escapeCsv('line1\nline2')).toBe('line1 line2');
+  it('quotes fields containing newlines instead of flattening them', () => {
+    expect(escapeCsv('line1\nline2')).toBe('"line1\nline2"');
+    expect(escapeCsv('line1\r\nline2')).toBe('"line1\r\nline2"');
+    expect(escapeCsv('line1\rline2')).toBe('"line1\rline2"');
   });
 
   it('parses quoted fields back out', () => {
     expect(parseCsvLine('a,"b,c",d')).toEqual(['a', 'b,c', 'd']);
     expect(parseCsvLine('a,"say ""hi""",c')).toEqual(['a', 'say "hi"', 'c']);
+  });
+
+  it('parses multiline records with embedded newlines, quotes, CRLF, and BOM', () => {
+    const csv = '\uFEFFa,b,c\r\n1,"line1\nline2\n\n""quoted""",3\r\n\r\n4,5,\r\n';
+    expect(parseCsvRecords(csv)).toEqual([
+      ['a', 'b', 'c'],
+      ['1', 'line1\nline2\n\n"quoted"', '3'],
+      ['4', '5', ''],
+    ]);
+  });
+
+  it('round-trips multiline notes through buildCsvRow, parseCsvRecords, and parseCsvRow', () => {
+    const notes = 'Line 1\nLine 2, with "quotes"\n\nLine 4';
+    const rowText = buildCsvRow({
+      activityId: 'a1',
+      activityName: 'Running',
+      icon: 'run',
+      entryId: 'e1',
+      startDate: new Date('2023-01-01T12:00:00Z'),
+      endDate: new Date('2023-01-01T12:30:00Z'),
+      notes,
+      imageRefs: ['img:abc123'],
+      tags: [{ id: 't1', name: 'Cardio', color: '#FF0000' }],
+    });
+    const csv = `${CSV_HEADER}\r\n${rowText}\r\n`;
+
+    const records = parseCsvRecords(csv);
+    expect(records).toHaveLength(2);
+    const layout = detectLayout(records[0])!;
+    expect(layout).toEqual({
+      hasIds: true,
+      hasEndDate: true,
+      hasTags: true,
+      hasThumbnail: true,
+    });
+    const parsed = parseCsvRow(records[1], layout)!;
+    expect(parsed.notes).toBe(notes);
+    expect(parsed.tagDefinitions).toEqual([{ name: 'Cardio', color: '#FF0000' }]);
+    expect(parsed.imageValues).toEqual(['20230101_120000_01_abc123.jpg']);
   });
 });
 

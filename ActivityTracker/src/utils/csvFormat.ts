@@ -97,11 +97,74 @@ export const parseArchiveName = (
 
 export const escapeCsv = (field: unknown): string => {
   if (field === undefined || field === null) return '';
-  const value = String(field).replace(/\r?\n/g, ' ');
-  if (value.includes(',') || value.includes('"')) {
+  const value = String(field);
+  if (
+    value.includes(',') ||
+    value.includes('"') ||
+    value.includes('\n') ||
+    value.includes('\r')
+  ) {
     return `"${value.replace(/"/g, '""')}"`;
   }
   return value;
+};
+
+/**
+ * Parse an entire CSV document into records (each an array of field strings),
+ * respecting RFC 4180 quoting so embedded newlines inside quoted fields stay
+ * within their field rather than splitting the row.
+ */
+export const parseCsvRecords = (csvText: string): string[][] => {
+  const input = csvText.startsWith('\uFEFF') ? csvText.slice(1) : csvText;
+  const records: string[][] = [];
+  let record: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let sawQuote = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i];
+
+    if (inQuotes) {
+      if (char === '"') {
+        if (input[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += char;
+      }
+    } else if (char === '"') {
+      inQuotes = true;
+      sawQuote = true;
+    } else if (char === ',') {
+      record.push(current);
+      current = '';
+      sawQuote = false;
+    } else if (char === '\r' || char === '\n') {
+      if (char === '\r' && input[i + 1] === '\n') {
+        i++;
+      }
+      if (record.length > 0 || current.length > 0 || sawQuote) {
+        record.push(current);
+        records.push(record);
+      }
+      record = [];
+      current = '';
+      sawQuote = false;
+    } else {
+      current += char;
+    }
+  }
+
+  if (record.length > 0 || current.length > 0 || sawQuote) {
+    record.push(current);
+    records.push(record);
+  }
+
+  return records;
 };
 
 export const parseCsvLine = (line: string): string[] => {
@@ -210,8 +273,8 @@ export interface CsvLayout {
   hasThumbnail: boolean;
 }
 
-export const detectLayout = (headerLine: string): CsvLayout | null => {
-  const header = parseCsvLine(headerLine);
+export const detectLayout = (headerInput: string | string[]): CsvLayout | null => {
+  const header = Array.isArray(headerInput) ? headerInput : parseCsvLine(headerInput);
   if (!header.includes('Activity') || (!header.includes('Date') && !header.includes('StartDate'))) {
     return null;
   }
@@ -224,12 +287,20 @@ export const detectLayout = (headerLine: string): CsvLayout | null => {
 };
 
 /**
- * Parse one data line against a detected layout.
- * Returns null for lines that cannot be interpreted, which the caller skips.
+ * Parse one data record (raw line or pre-split fields) against a detected layout.
+ * Returns null for rows that cannot be interpreted, which the caller skips.
  */
-export const parseCsvRow = (line: string, layout: CsvLayout): ParsedCsvRow | null => {
-  if (!line || line.trim() === '') return null;
-  const values = parseCsvLine(line);
+export const parseCsvRow = (lineOrValues: string | string[], layout: CsvLayout): ParsedCsvRow | null => {
+  let values: string[];
+  if (Array.isArray(lineOrValues)) {
+    if (lineOrValues.length === 0 || (lineOrValues.length === 1 && lineOrValues[0].trim() === '')) {
+      return null;
+    }
+    values = lineOrValues;
+  } else {
+    if (!lineOrValues || lineOrValues.trim() === '') return null;
+    values = parseCsvLine(lineOrValues);
+  }
 
   let activityId: string | undefined;
   let activityName: string | undefined;
